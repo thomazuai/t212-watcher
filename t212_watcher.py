@@ -14,11 +14,7 @@ import pandas as pd
 T212_ENV = os.getenv("T212_ENV", "demo").strip().lower()
 T212_API_KEY = os.getenv("T212_API_KEY", "").strip()
 T212_API_SECRET = os.getenv("T212_API_SECRET", "").strip()
-
-if T212_ENV not in ("demo", "live"):
-    raise ValueError("T212_ENV must be 'demo' or 'live'")
-
-BASE_URL = "https://" + T212_ENV + "about:sanitized" + "api/v0"
+BASE_URL = os.getenv("T212_BASE_URL", "").strip().rstrip("/")
 
 STOP_LOSS_PCT = 0.07
 POLL_INTERVAL_SEC = 15
@@ -31,8 +27,8 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S"
 )
 
-if not T212_API_KEY or not T212_API_SECRET:
-    raise ValueError("Missing T212_API_KEY or T212_API_SECRET environment variables!")
+if not T212_API_KEY or not T212_API_SECRET or not BASE_URL:
+    raise ValueError("Missing T212_API_KEY, T212_API_SECRET, or T212_BASE_URL secret!")
 
 AUTH = HTTPBasicAuth(T212_API_KEY, T212_API_SECRET)
 HEADERS = {"Content-Type": "application/json"}
@@ -183,7 +179,7 @@ def check_two_day_sma50_exits():
 # 5. MAIN NYSE/NASDAQ-CLOCK EXECUTION LOOP
 # ==========================================
 def main():
-    logging.info("Starting Trading 212 Watcher in [%s] mode -> %s", T212_ENV.upper(), BASE_URL)
+    logging.info("Starting Trading 212 Watcher in [%s] mode...", T212_ENV.upper())
     sma_checked_today = False
 
     while True:
