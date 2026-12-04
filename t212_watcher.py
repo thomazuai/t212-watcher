@@ -41,7 +41,7 @@ HEADERS = {"Content-Type": "application/json"}
 def t212_get(endpoint):
     resp = requests.get(f"{BASE_URL}{endpoint}", auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
-        logging.warning("Rate limited (429) on GET %s. Sleeping 12s...", endpoint)
+        logging.warning("Rate limited (429). Sleeping 12s...")
         time.sleep(12)
         return None
     resp.raise_for_status()
@@ -50,11 +50,11 @@ def t212_get(endpoint):
 def t212_post(endpoint, payload):
     resp = requests.post(f"{BASE_URL}{endpoint}", json=payload, auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
-        logging.warning("Rate limited (429) on POST %s. Sleeping 12s...", endpoint)
+        logging.warning("Rate limited (429). Sleeping 12s...")
         time.sleep(12)
         return None
     if not resp.ok:
-        logging.error("POST %s failed (%s): %s", endpoint, resp.status_code, resp.text)
+        logging.error("Order POST failed (HTTP %s).", resp.status_code)
         return None
     return resp.json()
 
@@ -69,54 +69,59 @@ def to_yf_symbol(t212_ticker):
     return t212_ticker.split("_")[0].replace(".", "-")
 
 # ==========================================
-# 3. PROTECTIVE -7% STOP-LOSS ENGINE (WHOLE + FRACTIONAL)
+# 3. PROTECTIVE -7% STOP-LOSS ENGINE (REDACTED LOGS)
 # ==========================================
 def ensure_protective_stops():
     portfolio = t212_get("/equity/portfolio")
+    if portfolio is None:
+        return True  # Keep alive on transient network hiccup
+
+    active_swing_positions = [
+        pos for pos in portfolio
+        if pos.get("ticker")
+        and pos.get("ticker") not in EXCLUDED_T212_TICKERS
+        and float(pos.get("quantity", 0)) > 0
+        and float(pos.get("averagePrice", 0)) > 0
+    ]
+
+    # Auto-shutdown immediately if no active swing positions exist (saves compute & carbon)
+    if not active_swing_positions:
+        logging.info("No active swing positions found. Shutting down runner cleanly to save compute.")
+        return False
+
     time.sleep(5.2)
     orders = t212_get("/equity/orders")
-
-    if portfolio is None or orders is None:
-        return
+    if orders is None:
+        return True
 
     active_stops = {
         o["ticker"]: o for o in orders
         if o.get("type") == "STOP" and float(o.get("quantity", 0)) < 0
     }
 
-    for pos in portfolio:
-        t212_sym = pos.get("ticker")
-        qty = float(pos.get("quantity", 0))
-        avg_price = float(pos.get("averagePrice", 0))
+    for idx, pos in enumerate(active_swing_positions, start=1):
+        t212_sym = pos["ticker"]
+        qty = float(pos["quantity"])
+        avg_price = float(pos["averagePrice"])
         cur_price = float(pos.get("currentPrice", 0))
-
-        if not t212_sym or qty <= 0 or avg_price <= 0:
-            continue
-        if t212_sym in EXCLUDED_T212_TICKERS:
-            continue
 
         stop_price = round(avg_price * (1 - STOP_LOSS_PCT), 2)
         full_sell_qty = -abs(round(qty, 6))
 
-        # 1. Live Stop / Gap-Down Check (runs for ALL positions, closing any remaining fractional shares too)
+        # 1. Live Stop / Gap-Down Check (protects all whole + fractional shares)
         if cur_price > 0 and cur_price <= stop_price:
-            logging.warning(
-                "STOP-LOSS TRIGGERED: %s | Qty: %.4f | Current: $%.2f <= -7%% Stop: $%.2f --> Exiting 100%%!",
-                t212_sym, qty, cur_price, stop_price
-            )
+            logging.warning("STOP-LOSS TRIGGERED on Position #%d --> Exiting 100%%!", idx)
             if t212_sym in active_stops:
                 t212_delete(f"/equity/orders/{active_stops[t212_sym]['id']}")
                 time.sleep(2.5)
             res = t212_post("/equity/orders/market", {"quantity": full_sell_qty, "ticker": t212_sym})
             if res:
-                logging.info("100%% STOP EXIT CONFIRMED for %s", t212_sym)
+                logging.info("100%% STOP EXIT CONFIRMED for Position #%d.", idx)
             time.sleep(2.5)
             continue
 
         # 2. Automatic Broker-Side GTC Stop for whole shares when no stop order exists yet
         whole_shares = int(qty)
-        frac_remainder = round(qty - whole_shares, 6)
-
         if whole_shares >= 1 and t212_sym not in active_stops:
             payload = {
                 "quantity": -whole_shares,
@@ -124,26 +129,17 @@ def ensure_protective_stops():
                 "ticker": t212_sym,
                 "timeValidity": "GOOD_TILL_CANCEL"
             }
-            logging.info(
-                "NEW FILL DETECTED: %s | Whole Shares: %d (of %.4f) | Entry: $%.2f --> Placing -7%% STOP at $%.2f",
-                t212_sym, whole_shares, qty, avg_price, stop_price
-            )
+            logging.info("NEW FILL DETECTED on Position #%d --> Placing -7%% native STOP.", idx)
             res = t212_post("/equity/orders/stop", payload)
             if res:
-                logging.info("STOP ORDER CONFIRMED for %s (Order ID: %s)", t212_sym, res.get("id"))
+                logging.info("STOP ORDER CONFIRMED for Position #%d.", idx)
             time.sleep(2.5)
         elif t212_sym in active_stops:
-            stopped_qty = abs(float(active_stops[t212_sym].get("quantity", 0)))
-            unstopped_qty = max(0.0, round(qty - stopped_qty, 6))
-            logging.info(
-                "WATCHING: %s | Stopped: %.4f | Frac Backup: %.4f | Current: $%.2f | -7%% Stop: $%.2f",
-                t212_sym, stopped_qty, unstopped_qty, cur_price, stop_price
-            )
+            logging.info("WATCHING Position #%d: Native whole-share STOP + fractional backup active.", idx)
         else:
-            logging.info(
-                "FRACTIONAL WATCH ACTIVE: %s (Qty: %.4f < 1.0) | Current: $%.2f | Backup -7%% Stop: $%.2f",
-                t212_sym, frac_remainder, cur_price, stop_price
-            )
+            logging.info("WATCHING Position #%d: Fractional backup -7%% stop watch active.", idx)
+
+    return True
 
 # ==========================================
 # 4. AUTOMATIC TAKE-PROFIT: 2-DAY CLOSE < 50-DAY SMA
@@ -151,18 +147,17 @@ def ensure_protective_stops():
 def check_two_day_sma50_exits():
     logging.info("Running pre-close Config C check (2 consecutive daily closes < 50-Day SMA)...")
     portfolio = t212_get("/equity/portfolio")
-    time.sleep(5.2)
-    orders = t212_get("/equity/orders")
-
     if not portfolio:
         return
 
+    time.sleep(5.2)
+    orders = t212_get("/equity/orders")
     active_stops = {
         o["ticker"]: o for o in (orders or [])
         if o.get("type") == "STOP" and float(o.get("quantity", 0)) < 0
     }
 
-    for pos in portfolio:
+    for idx, pos in enumerate(portfolio, start=1):
         t212_sym = pos.get("ticker")
         qty = float(pos.get("quantity", 0))
         avg_price = float(pos.get("averagePrice", 0))
@@ -190,10 +185,7 @@ def check_two_day_sma50_exits():
             )
 
             if both_below:
-                logging.info(
-                    "2-DAY 50-SMA TAKE-PROFIT TRIGGERED: %s (%s) | Current: $%.2f > Entry: $%.2f",
-                    t212_sym, yf_sym, cur_price, avg_price
-                )
+                logging.info("2-DAY 50-SMA TAKE-PROFIT TRIGGERED on Position #%d --> Exiting 100%%!", idx)
                 if t212_sym in active_stops:
                     stop_id = active_stops[t212_sym]["id"]
                     t212_delete(f"/equity/orders/{stop_id}")
@@ -205,10 +197,10 @@ def check_two_day_sma50_exits():
                 }
                 res = t212_post("/equity/orders/market", sell_payload)
                 if res:
-                    logging.info("PROFIT EXIT CONFIRMED for %s", t212_sym)
+                    logging.info("PROFIT EXIT CONFIRMED for Position #%d.", idx)
                 time.sleep(2.5)
-        except Exception as exc:
-            logging.error("Error checking 50-SMA for %s: %s", yf_sym, exc)
+        except Exception:
+            logging.error("Error checking 50-SMA on Position #%d.", idx)
 
 # ==========================================
 # 5. MAIN NYSE/NASDAQ-CLOCK EXECUTION LOOP
@@ -230,14 +222,16 @@ def main():
             continue
 
         try:
-            ensure_protective_stops()
+            has_positions = ensure_protective_stops()
+            if not has_positions:
+                break
 
             if dt_time(15, 50) <= current_et <= dt_time(15, 58) and not sma_checked_today:
                 check_two_day_sma50_exits()
                 sma_checked_today = True
 
         except Exception as e:
-            logging.error("Loop iteration error: %s", e)
+            logging.error("Loop iteration error: %s", type(e).__name__)
 
         time.sleep(POLL_INTERVAL_SEC)
 
