@@ -11,7 +11,6 @@ import pandas as pd
 # ==========================================
 # 1. CONFIGURATION & SAFETY SETTINGS
 # ==========================================
-# Keep T212_ENV = "demo" until tested on Invest Practice!
 T212_ENV = os.getenv("T212_ENV", "demo").lower()
 T212_API_KEY = os.getenv("T212_API_KEY", "").strip()
 T212_API_SECRET = os.getenv("T212_API_SECRET", "").strip()
@@ -22,12 +21,9 @@ BASE_URL = (
     else "https://trading212.com"
 )
 
-# Validated Config C Strategy Rules
-STOP_LOSS_PCT = 0.07          # Hard -7.0% stop-loss
-POLL_INTERVAL_SEC = 15        # Poll every 15s (safely within T212's 1 req/5s limit)
-NY_TZ = ZoneInfo("America/New_York")  # Automatically handles US & UK DST mismatches!
-
-# Optional: Add any non-strategy tickers in your T212 account you NEVER want touched
+STOP_LOSS_PCT = 0.07
+POLL_INTERVAL_SEC = 15
+NY_TZ = ZoneInfo("America/New_York")
 EXCLUDED_T212_TICKERS = {"VUSA_EQ", "VUAG_EQ", "CSPX_EQ"}
 
 logging.basicConfig(
@@ -42,7 +38,6 @@ if not T212_API_KEY or not T212_API_SECRET:
 AUTH = HTTPBasicAuth(T212_API_KEY, T212_API_SECRET)
 HEADERS = {"Content-Type": "application/json"}
 
-
 # ==========================================
 # 2. TRADING 212 API HELPER FUNCTIONS
 # ==========================================
@@ -55,7 +50,6 @@ def t212_get(endpoint):
     resp.raise_for_status()
     return resp.json()
 
-
 def t212_post(endpoint, payload):
     resp = requests.post(f"{BASE_URL}{endpoint}", json=payload, auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
@@ -67,7 +61,6 @@ def t212_post(endpoint, payload):
         return None
     return resp.json()
 
-
 def t212_delete(endpoint):
     resp = requests.delete(f"{BASE_URL}{endpoint}", auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
@@ -75,18 +68,15 @@ def t212_delete(endpoint):
         return False
     return resp.ok
 
-
 def to_yf_symbol(t212_ticker):
-    """Converts Trading 212 instrument code (e.g. 'NVDA_US_EQ') to Yahoo ticker ('NVDA')."""
     return t212_ticker.split("_")[0].replace(".", "-")
-
 
 # ==========================================
 # 3. PROTECTIVE -7% STOP-LOSS ENGINE
 # ==========================================
 def ensure_protective_stops():
     portfolio = t212_get("/equity/portfolio")
-    time.sleep(5.2)  # Respect Trading 212's 1 req / 5s limit
+    time.sleep(5.2)
     orders = t212_get("/equity/orders")
 
     if portfolio is None or orders is None:
@@ -108,7 +98,7 @@ def ensure_protective_stops():
             continue
 
         stop_price = round(avg_price * (1 - STOP_LOSS_PCT), 2)
-        sell_qty = -abs(round(qty, 6))  # T212 requires negative qty for sell orders
+        sell_qty = -abs(round(qty, 6))
 
         payload = {
             "quantity": sell_qty,
@@ -124,7 +114,6 @@ def ensure_protective_stops():
         if res:
             logging.info("STOP ORDER CONFIRMED for %s (Order ID: %s)", t212_sym, res.get("id"))
         time.sleep(2.0)
-
 
 # ==========================================
 # 4. CONFIG C EXIT: 2-DAY CLOSE < 50-DAY SMA
@@ -152,7 +141,6 @@ def check_two_day_sma50_exits():
         if not t212_sym or qty <= 0 or t212_sym in EXCLUDED_T212_TICKERS:
             continue
 
-        # Only apply 50-SMA exit when position is IN PROFIT (-7% hard stop handles losses)
         if cur_price <= avg_price:
             continue
 
@@ -176,13 +164,11 @@ def check_two_day_sma50_exits():
                     "2-DAY 50-SMA EXIT TRIGGERED: %s (%s) | Current: $%.2f > Entry: $%.2f",
                     t212_sym, yf_sym, cur_price, avg_price
                 )
-                # 1. Cancel existing GTC Stop-Loss first so shares aren't locked
                 if t212_sym in active_stops:
                     stop_id = active_stops[t212_sym]["id"]
                     t212_delete(f"/equity/orders/{stop_id}")
                     time.sleep(2.0)
 
-                # 2. Submit Market Sell for 100% of shares
                 sell_payload = {
                     "quantity": -abs(round(qty, 6)),
                     "ticker": t212_sym
@@ -193,7 +179,6 @@ def check_two_day_sma50_exits():
                 time.sleep(2.0)
         except Exception as exc:
             logging.error("Error checking 50-SMA for %s: %s", yf_sym, exc)
-
 
 # ==========================================
 # 5. MAIN NYSE/NASDAQ-CLOCK EXECUTION LOOP
@@ -206,12 +191,10 @@ def main():
         now_ny = datetime.now(NY_TZ)
         current_et = now_ny.time()
 
-        # Stop cleanly 5 minutes after NYSE/Nasdaq close (16:05 ET = 21:05 UK winter / 20:05 UK DST)
         if current_et >= dt_time(16, 5):
             logging.info("US market closed (16:05 ET). Shutting down watcher cleanly.")
             break
 
-        # Wait politely if GitHub Actions started before 09:29 ET
         if current_et < dt_time(9, 29):
             time.sleep(30)
             continue
@@ -219,7 +202,6 @@ def main():
         try:
             ensure_protective_stops()
 
-            # Run 2-Day 50-SMA exit scan once in the final 10 mins before US close (15:50–15:58 ET)
             if dt_time(15, 50) <= current_et <= dt_time(15, 58) and not sma_checked_today:
                 check_two_day_sma50_exits()
                 sma_checked_today = True
@@ -228,7 +210,6 @@ def main():
             logging.error("Loop iteration error: %s", e)
 
         time.sleep(POLL_INTERVAL_SEC)
-
 
 if __name__ == "__main__":
     main()
