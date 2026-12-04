@@ -69,7 +69,7 @@ def to_yf_symbol(t212_ticker):
     return t212_ticker.split("_")[0].replace(".", "-")
 
 # ==========================================
-# 3. PROTECTIVE -7% STOP-LOSS ENGINE (CONFLICT-FREE)
+# 3. PROTECTIVE -7% STOP-LOSS ENGINE (WHOLE + FRACTIONAL)
 # ==========================================
 def ensure_protective_stops():
     portfolio = t212_get("/equity/portfolio")
@@ -95,28 +95,29 @@ def ensure_protective_stops():
         if t212_sym in EXCLUDED_T212_TICKERS:
             continue
 
-        # If you already attached a manual (or API) STOP order in T212, respect it cleanly
-        if t212_sym in active_stops:
-            continue
-
         stop_price = round(avg_price * (1 - STOP_LOSS_PCT), 2)
         full_sell_qty = -abs(round(qty, 6))
 
-        # Backup Virtual Stop / Gap-Down Exit for unstopped or fractional shares
+        # 1. Live Stop / Gap-Down Check (runs for ALL positions, closing any remaining fractional shares too)
         if cur_price > 0 and cur_price <= stop_price:
             logging.warning(
-                "BACKUP STOP HIT: %s current ($%.2f) <= -7%% stop ($%.2f) --> Exiting 100%% via Market Sell!",
-                t212_sym, cur_price, stop_price
+                "STOP-LOSS TRIGGERED: %s | Qty: %.4f | Current: $%.2f <= -7%% Stop: $%.2f --> Exiting 100%%!",
+                t212_sym, qty, cur_price, stop_price
             )
+            if t212_sym in active_stops:
+                t212_delete(f"/equity/orders/{active_stops[t212_sym]['id']}")
+                time.sleep(2.5)
             res = t212_post("/equity/orders/market", {"quantity": full_sell_qty, "ticker": t212_sym})
             if res:
-                logging.info("STOP EXIT CONFIRMED for %s", t212_sym)
+                logging.info("100%% STOP EXIT CONFIRMED for %s", t212_sym)
             time.sleep(2.5)
             continue
 
-        # Automatic Broker-Side GTC Stop for whole shares when no manual stop exists yet
+        # 2. Automatic Broker-Side GTC Stop for whole shares when no stop order exists yet
         whole_shares = int(qty)
-        if whole_shares >= 1:
+        frac_remainder = round(qty - whole_shares, 6)
+
+        if whole_shares >= 1 and t212_sym not in active_stops:
             payload = {
                 "quantity": -whole_shares,
                 "stopPrice": stop_price,
@@ -131,10 +132,17 @@ def ensure_protective_stops():
             if res:
                 logging.info("STOP ORDER CONFIRMED for %s (Order ID: %s)", t212_sym, res.get("id"))
             time.sleep(2.5)
+        elif t212_sym in active_stops:
+            stopped_qty = abs(float(active_stops[t212_sym].get("quantity", 0)))
+            unstopped_qty = max(0.0, round(qty - stopped_qty, 6))
+            logging.info(
+                "WATCHING: %s | Stopped: %.4f | Frac Backup: %.4f | Current: $%.2f | -7%% Stop: $%.2f",
+                t212_sym, stopped_qty, unstopped_qty, cur_price, stop_price
+            )
         else:
             logging.info(
                 "FRACTIONAL WATCH ACTIVE: %s (Qty: %.4f < 1.0) | Current: $%.2f | Backup -7%% Stop: $%.2f",
-                t212_sym, qty, cur_price, stop_price
+                t212_sym, frac_remainder, cur_price, stop_price
             )
 
 # ==========================================
@@ -186,7 +194,6 @@ def check_two_day_sma50_exits():
                     "2-DAY 50-SMA TAKE-PROFIT TRIGGERED: %s (%s) | Current: $%.2f > Entry: $%.2f",
                     t212_sym, yf_sym, cur_price, avg_price
                 )
-                # Cancel any manual or API stop order first to unlock 100% of shares
                 if t212_sym in active_stops:
                     stop_id = active_stops[t212_sym]["id"]
                     t212_delete(f"/equity/orders/{stop_id}")
