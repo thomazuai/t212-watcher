@@ -11,15 +11,14 @@ import pandas as pd
 # ==========================================
 # 1. CONFIGURATION & SAFETY SETTINGS
 # ==========================================
-T212_ENV = os.getenv("T212_ENV", "demo").lower()
+T212_ENV = os.getenv("T212_ENV", "demo").strip().lower()
 T212_API_KEY = os.getenv("T212_API_KEY", "").strip()
 T212_API_SECRET = os.getenv("T212_API_SECRET", "").strip()
 
-BASE_URL = (
-    "https://trading212.com"
-    if T212_ENV == "live"
-    else "https://trading212.com"
-)
+if T212_ENV not in ("demo", "live"):
+    raise ValueError("T212_ENV must be 'demo' or 'live'")
+
+BASE_URL = "https://" + T212_ENV + "about:sanitized" + "api/v0"
 
 STOP_LOSS_PCT = 0.07
 POLL_INTERVAL_SEC = 15
@@ -184,7 +183,7 @@ def check_two_day_sma50_exits():
 # 5. MAIN NYSE/NASDAQ-CLOCK EXECUTION LOOP
 # ==========================================
 def main():
-    logging.info("Starting Trading 212 Watcher in [%s] mode (NYSE/Nasdaq ET Clock)...", T212_ENV.upper())
+    logging.info("Starting Trading 212 Watcher in [%s] mode -> %s", T212_ENV.upper(), BASE_URL)
     sma_checked_today = False
 
     while True:
