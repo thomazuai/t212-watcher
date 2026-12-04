@@ -121,7 +121,7 @@ def ensure_protective_stops():
                 "quantity": -whole_shares,
                 "stopPrice": stop_price,
                 "ticker": t212_sym,
-                "timeValidity": "GTC"
+                "timeValidity": "GOOD_TILL_CANCEL"
             }
             logging.info(
                 "NEW FILL DETECTED: %s | Whole Shares: %d (of %.4f) | Entry: $%.2f --> Placing -7%% STOP at $%.2f",
