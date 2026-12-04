@@ -19,6 +19,8 @@ BASE_URL = os.getenv("T212_BASE_URL", "").strip().rstrip("/")
 STOP_LOSS_PCT = 0.07
 POLL_INTERVAL_SEC = 25
 NY_TZ = ZoneInfo("America/New_York")
+
+# Add your existing long-term live tickers here before switching T212_ENV to "live"
 EXCLUDED_T212_TICKERS = {"VUSA_EQ", "VUAG_EQ", "CSPX_EQ"}
 
 logging.basicConfig(
@@ -67,7 +69,7 @@ def to_yf_symbol(t212_ticker):
     return t212_ticker.split("_")[0].replace(".", "-")
 
 # ==========================================
-# 3. PROTECTIVE -7% STOP-LOSS ENGINE (WHOLE & FRACTIONAL)
+# 3. PROTECTIVE -7% STOP-LOSS ENGINE (CONFLICT-FREE)
 # ==========================================
 def ensure_protective_stops():
     portfolio = t212_get("/equity/portfolio")
@@ -90,50 +92,53 @@ def ensure_protective_stops():
 
         if not t212_sym or qty <= 0 or avg_price <= 0:
             continue
-        if t212_sym in EXCLUDED_T212_TICKERS or t212_sym in active_stops:
+        if t212_sym in EXCLUDED_T212_TICKERS:
+            continue
+
+        # If you already attached a manual (or API) STOP order in T212, respect it cleanly
+        if t212_sym in active_stops:
             continue
 
         stop_price = round(avg_price * (1 - STOP_LOSS_PCT), 2)
-        sell_qty = -abs(round(qty, 6))
+        full_sell_qty = -abs(round(qty, 6))
 
-        # Fail-safe 1: If current price is already at or below -7% stop, exit immediately via Market Sell
+        # Backup Virtual Stop / Gap-Down Exit for unstopped or fractional shares
         if cur_price > 0 and cur_price <= stop_price:
             logging.warning(
-                "STOP HIT / GAP FAIL-SAFE: %s current ($%.2f) <= -7%% stop ($%.2f) --> Market Sell!",
+                "BACKUP STOP HIT: %s current ($%.2f) <= -7%% stop ($%.2f) --> Exiting 100%% via Market Sell!",
                 t212_sym, cur_price, stop_price
             )
-            res = t212_post("/equity/orders/market", {"quantity": sell_qty, "ticker": t212_sym})
+            res = t212_post("/equity/orders/market", {"quantity": full_sell_qty, "ticker": t212_sym})
             if res:
                 logging.info("STOP EXIT CONFIRMED for %s", t212_sym)
             time.sleep(2.5)
             continue
 
-        # Fail-safe 2: T212 native STOP orders require |quantity| >= 1.0 whole share;
-        # positions < 1.0 share are watched dynamically every 25s by Fail-safe 1 above.
-        if qty < 1.0:
+        # Automatic Broker-Side GTC Stop for whole shares when no manual stop exists yet
+        whole_shares = int(qty)
+        if whole_shares >= 1:
+            payload = {
+                "quantity": -whole_shares,
+                "stopPrice": stop_price,
+                "ticker": t212_sym,
+                "timeValidity": "GTC"
+            }
             logging.info(
-                "FRACTIONAL WATCH ACTIVE: %s (Qty: %.4f < 1.0) | Current: $%.2f | Virtual -7%% Stop: $%.2f",
+                "NEW FILL DETECTED: %s | Whole Shares: %d (of %.4f) | Entry: $%.2f --> Placing -7%% STOP at $%.2f",
+                t212_sym, whole_shares, qty, avg_price, stop_price
+            )
+            res = t212_post("/equity/orders/stop", payload)
+            if res:
+                logging.info("STOP ORDER CONFIRMED for %s (Order ID: %s)", t212_sym, res.get("id"))
+            time.sleep(2.5)
+        else:
+            logging.info(
+                "FRACTIONAL WATCH ACTIVE: %s (Qty: %.4f < 1.0) | Current: $%.2f | Backup -7%% Stop: $%.2f",
                 t212_sym, qty, cur_price, stop_price
             )
-            continue
-
-        payload = {
-            "quantity": sell_qty,
-            "stopPrice": stop_price,
-            "ticker": t212_sym,
-            "timeValidity": "GTC"
-        }
-        logging.info(
-            "NEW FILL DETECTED: %s | Qty: %.4f | Avg Entry: $%.2f --> Placing -7%% STOP at $%.2f",
-            t212_sym, qty, avg_price, stop_price
-        )
-        res = t212_post("/equity/orders/stop", payload)
-        if res:
-            logging.info("STOP ORDER CONFIRMED for %s (Order ID: %s)", t212_sym, res.get("id"))
-        time.sleep(2.5)
 
 # ==========================================
-# 4. CONFIG C EXIT: 2-DAY CLOSE < 50-DAY SMA
+# 4. AUTOMATIC TAKE-PROFIT: 2-DAY CLOSE < 50-DAY SMA
 # ==========================================
 def check_two_day_sma50_exits():
     logging.info("Running pre-close Config C check (2 consecutive daily closes < 50-Day SMA)...")
@@ -178,9 +183,10 @@ def check_two_day_sma50_exits():
 
             if both_below:
                 logging.info(
-                    "2-DAY 50-SMA EXIT TRIGGERED: %s (%s) | Current: $%.2f > Entry: $%.2f",
+                    "2-DAY 50-SMA TAKE-PROFIT TRIGGERED: %s (%s) | Current: $%.2f > Entry: $%.2f",
                     t212_sym, yf_sym, cur_price, avg_price
                 )
+                # Cancel any manual or API stop order first to unlock 100% of shares
                 if t212_sym in active_stops:
                     stop_id = active_stops[t212_sym]["id"]
                     t212_delete(f"/equity/orders/{stop_id}")
@@ -192,7 +198,7 @@ def check_two_day_sma50_exits():
                 }
                 res = t212_post("/equity/orders/market", sell_payload)
                 if res:
-                    logging.info("PROFIT EXIT EXECUTED for %s", t212_sym)
+                    logging.info("PROFIT EXIT CONFIRMED for %s", t212_sym)
                 time.sleep(2.5)
         except Exception as exc:
             logging.error("Error checking 50-SMA for %s: %s", yf_sym, exc)
