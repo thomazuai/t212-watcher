@@ -99,7 +99,7 @@ def ensure_protective_stops():
             "quantity": sell_qty,
             "stopPrice": stop_price,
             "ticker": t212_sym,
-            "timeValidity": "GTC"
+            "timeInForce": "GOOD_TILL_CANCEL"
         }
         logging.info(
             "NEW FILL DETECTED: %s | Qty: %.4f | Avg Entry: $%.2f --> Placing -7%% STOP at $%.2f",
