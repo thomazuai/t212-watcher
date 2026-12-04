@@ -17,7 +17,7 @@ T212_API_SECRET = os.getenv("T212_API_SECRET", "").strip()
 BASE_URL = os.getenv("T212_BASE_URL", "").strip().rstrip("/")
 
 STOP_LOSS_PCT = 0.07
-POLL_INTERVAL_SEC = 15
+POLL_INTERVAL_SEC = 25
 NY_TZ = ZoneInfo("America/New_York")
 EXCLUDED_T212_TICKERS = {"VUSA_EQ", "VUAG_EQ", "CSPX_EQ"}
 
@@ -39,8 +39,8 @@ HEADERS = {"Content-Type": "application/json"}
 def t212_get(endpoint):
     resp = requests.get(f"{BASE_URL}{endpoint}", auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
-        logging.warning("Rate limited (429) on GET %s. Sleeping 10s...", endpoint)
-        time.sleep(10)
+        logging.warning("Rate limited (429) on GET %s. Sleeping 12s...", endpoint)
+        time.sleep(12)
         return None
     resp.raise_for_status()
     return resp.json()
@@ -48,8 +48,8 @@ def t212_get(endpoint):
 def t212_post(endpoint, payload):
     resp = requests.post(f"{BASE_URL}{endpoint}", json=payload, auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
-        logging.warning("Rate limited (429) on POST %s. Sleeping 10s...", endpoint)
-        time.sleep(10)
+        logging.warning("Rate limited (429) on POST %s. Sleeping 12s...", endpoint)
+        time.sleep(12)
         return None
     if not resp.ok:
         logging.error("POST %s failed (%s): %s", endpoint, resp.status_code, resp.text)
@@ -59,7 +59,7 @@ def t212_post(endpoint, payload):
 def t212_delete(endpoint):
     resp = requests.delete(f"{BASE_URL}{endpoint}", auth=AUTH, headers=HEADERS, timeout=15)
     if resp.status_code == 429:
-        time.sleep(10)
+        time.sleep(12)
         return False
     return resp.ok
 
@@ -67,7 +67,7 @@ def to_yf_symbol(t212_ticker):
     return t212_ticker.split("_")[0].replace(".", "-")
 
 # ==========================================
-# 3. PROTECTIVE -7% STOP-LOSS ENGINE
+# 3. PROTECTIVE -7% STOP-LOSS ENGINE (WHOLE & FRACTIONAL)
 # ==========================================
 def ensure_protective_stops():
     portfolio = t212_get("/equity/portfolio")
@@ -86,6 +86,7 @@ def ensure_protective_stops():
         t212_sym = pos.get("ticker")
         qty = float(pos.get("quantity", 0))
         avg_price = float(pos.get("averagePrice", 0))
+        cur_price = float(pos.get("currentPrice", 0))
 
         if not t212_sym or qty <= 0 or avg_price <= 0:
             continue
@@ -95,11 +96,32 @@ def ensure_protective_stops():
         stop_price = round(avg_price * (1 - STOP_LOSS_PCT), 2)
         sell_qty = -abs(round(qty, 6))
 
+        # Fail-safe 1: If current price is already at or below -7% stop, exit immediately via Market Sell
+        if cur_price > 0 and cur_price <= stop_price:
+            logging.warning(
+                "STOP HIT / GAP FAIL-SAFE: %s current ($%.2f) <= -7%% stop ($%.2f) --> Market Sell!",
+                t212_sym, cur_price, stop_price
+            )
+            res = t212_post("/equity/orders/market", {"quantity": sell_qty, "ticker": t212_sym})
+            if res:
+                logging.info("STOP EXIT CONFIRMED for %s", t212_sym)
+            time.sleep(2.5)
+            continue
+
+        # Fail-safe 2: T212 native STOP orders require |quantity| >= 1.0 whole share;
+        # positions < 1.0 share are watched dynamically every 25s by Fail-safe 1 above.
+        if qty < 1.0:
+            logging.info(
+                "FRACTIONAL WATCH ACTIVE: %s (Qty: %.4f < 1.0) | Current: $%.2f | Virtual -7%% Stop: $%.2f",
+                t212_sym, qty, cur_price, stop_price
+            )
+            continue
+
         payload = {
             "quantity": sell_qty,
             "stopPrice": stop_price,
             "ticker": t212_sym,
-            "timeInForce": "GOOD_TILL_CANCEL"
+            "timeValidity": "GTC"
         }
         logging.info(
             "NEW FILL DETECTED: %s | Qty: %.4f | Avg Entry: $%.2f --> Placing -7%% STOP at $%.2f",
@@ -108,7 +130,7 @@ def ensure_protective_stops():
         res = t212_post("/equity/orders/stop", payload)
         if res:
             logging.info("STOP ORDER CONFIRMED for %s (Order ID: %s)", t212_sym, res.get("id"))
-        time.sleep(2.0)
+        time.sleep(2.5)
 
 # ==========================================
 # 4. CONFIG C EXIT: 2-DAY CLOSE < 50-DAY SMA
@@ -162,7 +184,7 @@ def check_two_day_sma50_exits():
                 if t212_sym in active_stops:
                     stop_id = active_stops[t212_sym]["id"]
                     t212_delete(f"/equity/orders/{stop_id}")
-                    time.sleep(2.0)
+                    time.sleep(2.5)
 
                 sell_payload = {
                     "quantity": -abs(round(qty, 6)),
@@ -171,7 +193,7 @@ def check_two_day_sma50_exits():
                 res = t212_post("/equity/orders/market", sell_payload)
                 if res:
                     logging.info("PROFIT EXIT EXECUTED for %s", t212_sym)
-                time.sleep(2.0)
+                time.sleep(2.5)
         except Exception as exc:
             logging.error("Error checking 50-SMA for %s: %s", yf_sym, exc)
 
