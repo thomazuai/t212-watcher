@@ -2,16 +2,14 @@ name: Trading 212 Auto-Stop & 50-SMA Watcher
 
 on:
   schedule:
-    # Session 1: Starts 13:25 UTC (13:25 UK winter / 14:25 UK BST) -> covers NYSE open in all DST modes
     - cron: '25 13 * * 1-5'
-    # Session 2: Starts 17:20 UTC -> covers afternoon session through 16:05 ET close year-round
     - cron: '20 17 * * 1-5'
-  workflow_dispatch: # Allows 1-click manual test run anytime
+  workflow_dispatch:
 
 jobs:
   run-watcher:
     runs-on: ubuntu-latest
-    timeout-minutes: 255 # Max 4h 15m per session (well within GitHub's 360-min limit)
+    timeout-minutes: 255
 
     steps:
       - name: Checkout repository
@@ -30,4 +28,5 @@ jobs:
           T212_API_KEY: ${{ secrets.T212_API_KEY }}
           T212_API_SECRET: ${{ secrets.T212_API_SECRET }}
           T212_ENV: ${{ secrets.T212_ENV }}
+          T212_BASE_URL: ${{ secrets.T212_BASE_URL }}
         run: python t212_watcher.py
