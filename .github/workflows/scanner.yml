@@ -1,0 +1,54 @@
+name: T212 Swing & Buy-the-Dip Scanner
+
+on:
+  schedule:
+    - cron: '30 21 * * 0,2,4'   # Runs Sun, Tue, Thu at 21:30 UTC (after US 21:00 UK close)
+  workflow_dispatch:             # Adds a manual "Run workflow" button anytime
+
+jobs:
+  scan-and-email:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy lxml html5lib requests
+
+      - name: Run Both Scanners & Combine Output
+        run: |
+          python swing_scanner.py > report.txt
+          echo "" >> report.txt
+          python dip_monitor.py >> report.txt
+          cat report.txt
+
+      - name: Email Combined Live Report via Gmail
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: |
+          python -c '
+          import os, smtplib
+          from datetime import date
+          from email.message import EmailMessage
+
+          with open("report.txt") as f:
+              body = f.read()
+
+          tag = "[ACTION]" if ("DEPLOY £500" in body or "CANDIDATES" in body) else "[SCAN]"
+          msg = EmailMessage()
+          msg["Subject"] = f"{tag} T212 Swing & Buy-the-Dip Report ({date.today().isoformat()})"
+          msg["From"] = os.environ["GMAIL_USER"]
+          msg["To"] = os.environ["GMAIL_USER"]
+          msg.set_content(body)
+
+          smtp_host = "smtp." + "gmail.com"
+          with smtplib.SMTP_SSL(smtp_host, 465) as smtp:
+              smtp.login(os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"])
+              smtp.send_message(msg)
+          '
